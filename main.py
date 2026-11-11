@@ -126,6 +126,7 @@ def main(page: ft.Page):
                         bottom=ft.border.BorderSide(2, ft.Colors.GREY_800),
                         left=ft.border.BorderSide(2, ft.Colors.GREY_800)
                     )
+                    
                     icono_centro = None
                     color_titulo = ft.Colors.GREY_500
                     color_desc = ft.Colors.GREY_600
