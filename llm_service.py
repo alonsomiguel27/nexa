@@ -55,6 +55,49 @@ def generar_itinerario(peticion_libre: str) -> dict:
         print(f"Error de conexión con Groq: {e}")
         return None
     
+def modificar_itinerario(itinerario_actual: dict, peticion_cambio: str) -> dict:
+    """
+    Recibe el JSON de la ruta actual y una petición en lenguaje natural para ajustarla
+    (añadir una cafetería, quitar una parada, mover algo de día, etc.).
+    """
+    try:
+        itinerario_str = json.dumps(itinerario_actual, ensure_ascii=False)
+        
+        chat_completion = client.chat.completions.create(
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "Eres Nexa, un asistente de viajes experto. El usuario ya tiene un itinerario en formato JSON "
+                        "y quiere realizar un ajuste sobre él (añadir una parada, cambiar un sitio, mover algo de día, etc.). "
+                        "Modifica ÚNICAMENTE lo necesario según su petición y mantén intacto el resto del viaje.\n"
+                        "Devuelve SIEMPRE el itinerario completo actualizado respetando estrictamente este esquema JSON:\n\n"
+                        f"{SYSTEM_PROMPT_ITINERARIO}"
+                    )
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Itinerario actual:\n{itinerario_str}\n\n"
+                        f"Ajuste solicitado por el usuario: {peticion_cambio}"
+                    )
+                }
+            ],
+            model="openai/gpt-oss-120b",
+            response_format={"type": "json_object"},
+            temperature=0.3
+        )
+        
+        respuesta_cruda = chat_completion.choices[0].message.content
+        return json.loads(respuesta_cruda)
+        
+    except json.JSONDecodeError:
+        print("Error: Groq no devolvió un JSON válido al modificar la ruta.")
+        return None
+    except Exception as e:
+        print(f"Error de conexión con Groq al modificar: {e}")
+        return None
+    
 def generar_recomendacion_contextual(preferencia_usuario: str, datos_google_maps: list) -> str:
     """
     Patrón RAG: Toma los datos crudos de la API de Google y los pasa al LLM
