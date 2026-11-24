@@ -1,6 +1,14 @@
+import asyncio
 import flet as ft
-from llm_service import generar_itinerario, modificar_itinerario, generar_recomendacion_contextual
+from llm_service import (
+    generar_itinerario,
+    modificar_itinerario,
+    generar_recomendacion_contextual,
+    clasificar_intencion,
+    responder_consulta_ruta
+)
 from maps_service import buscar_lugares_por_texto
+from audio_service import GrabadorAudio, transcribir_audio, hablar, detener_audio
 
 # ==========================================
 # IDENTIDAD DE MARCA (Forest & Mint)
@@ -15,25 +23,25 @@ NEXA_CREAM = "#F1EFE6"
 # ==========================================
 THEMES = {
     "dark": {
-        "bg": "#0F1111",            # Negro carbón suave
-        "surface": "#181B1B",       # Tarjetas y barras
-        "border": "#2A2E2E",        # Bordes sutiles
-        "text": "#F1EFE6",          # Crema muy legible
-        "text_muted": "#8E9694",    # Gris neutro
-        "brand_highlight": NEXA_MINT,   # Menta brilla mejor sobre oscuro
+        "bg": "#0F1111",
+        "surface": "#181B1B",
+        "border": "#2A2E2E",
+        "text": "#F1EFE6",
+        "text_muted": "#8E9694",
+        "brand_highlight": NEXA_MINT,
         "brand_on_highlight": NEXA_DARK_GREEN,
-        "btn_bg": "#1F2423",        # Botón neutro elegante
+        "btn_bg": "#1F2423",
         "btn_text": "#F1EFE6",
     },
     "light": {
-        "bg": "#F7F8F7",            # Blanco roto minimalista
-        "surface": "#FFFFFF",       # Tarjetas y barras blancas
-        "border": "#E2E6E5",        # Bordes suaves
-        "text": "#121716",          # Casi negro
-        "text_muted": "#646E6C",    # Gris medio
-        "brand_highlight": NEXA_GREEN,  # Verde bosque contrasta mejor sobre claro
+        "bg": "#F7F8F7",
+        "surface": "#FFFFFF",
+        "border": "#E2E6E5",
+        "text": "#121716",
+        "text_muted": "#646E6C",
+        "brand_highlight": NEXA_GREEN,
         "brand_on_highlight": "#FFFFFF",
-        "btn_bg": "#121716",        # Botón oscuro minimalista
+        "btn_bg": "#121716",
         "btn_text": "#FFFFFF",
     }
 }
@@ -45,17 +53,69 @@ def main(page: ft.Page):
     page.window.resizable = False
     page.padding = 20
 
+    grabador = GrabadorAudio()
+
     estado_app = {
         "tema": "dark",
         "datos_json": None,
         "dia_actual": 1,
         "visitados": set(),
-        "ultimo_resultado_descubrir": None
+        "ultimo_resultado_descubrir": None,
+        "grabando": False,
+        "procesando_voz": False
     }
 
     def t(key: str) -> str:
-        """Devuelve el color correspondiente al tema activo."""
         return THEMES[estado_app["tema"]][key]
+
+    # ==========================================
+    # BANNER DE ESTADO DE VOZ
+    # ==========================================
+    texto_banner_voz = ft.Text("", size=13, expand=True)
+
+    def silenciar_nexa(e):
+        detener_audio()
+        boton_silenciar.visible = False
+        page.update()
+
+    boton_silenciar = ft.IconButton(
+        icon=ft.Icons.STOP_CIRCLE_OUTLINED,
+        icon_color=ft.Colors.RED_400,
+        icon_size=22,
+        tooltip="Detener voz",
+        visible=False,
+        on_click=silenciar_nexa
+    )
+
+    banner_voz = ft.Container(
+        content=ft.Row(
+            controls=[
+                ft.Icon(ft.Icons.GRAPHIC_EQ, size=18, color=NEXA_MINT),
+                texto_banner_voz,
+                boton_silenciar
+            ],
+            spacing=8,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER
+        ),
+        padding=ft.padding.Padding(left=12, right=6, top=6, bottom=6),
+        border_radius=10,
+        margin=ft.margin.Margin(bottom=12, top=0, left=0, right=0),
+        visible=False
+    )
+
+    def mostrar_banner_voz(mensaje: str, visible: bool = True, mostrando_audio: bool = False):
+        texto_banner_voz.value = mensaje
+        texto_banner_voz.color = t("text")
+        boton_silenciar.visible = mostrando_audio
+        banner_voz.bgcolor = t("surface")
+        banner_voz.border = ft.border.Border(
+            top=ft.border.BorderSide(1, t("brand_highlight")),
+            right=ft.border.BorderSide(1, t("brand_highlight")),
+            bottom=ft.border.BorderSide(1, t("brand_highlight")),
+            left=ft.border.BorderSide(1, t("brand_highlight"))
+        )
+        banner_voz.visible = visible
+        page.update()
 
     # ==========================================
     # VISTAS (PANTALLAS)
@@ -63,9 +123,6 @@ def main(page: ft.Page):
     vista_ruta = ft.Column(expand=True, visible=True, scroll=ft.ScrollMode.AUTO, spacing=0)
     vista_descubrir = ft.Column(expand=True, visible=False, scroll=ft.ScrollMode.AUTO, spacing=15)
 
-    # ==========================================
-    # CAMPOS DE TEXTO (Se actualizan al cambiar tema)
-    # ==========================================
     campo_peticion_ruta = ft.TextField(
         label="Dime tu plan de viaje",
         hint_text="Ej: Voy 3 días a Roma, quiero ver Trastevere.",
@@ -84,6 +141,119 @@ def main(page: ft.Page):
     contenedor_resultados = ft.Column(spacing=15)
 
     # ==========================================
+    # FLUJO CONVERSACIONAL POR VOZ (FASE 4.4)
+    # ==========================================
+    def actualizar_boton_voz():
+        if estado_app["grabando"]:
+            page.floating_action_button.icon = ft.Icons.STOP
+            page.floating_action_button.bgcolor = ft.Colors.RED_400
+            page.floating_action_button.foreground_color = ft.Colors.WHITE
+        elif estado_app["procesando_voz"]:
+            page.floating_action_button.icon = ft.Icons.HOURGLASS_TOP
+            page.floating_action_button.bgcolor = t("surface")
+            page.floating_action_button.foreground_color = t("brand_highlight")
+        else:
+            page.floating_action_button.icon = ft.Icons.MIC
+            page.floating_action_button.bgcolor = t("brand_highlight")
+            page.floating_action_button.foreground_color = t("brand_on_highlight")
+        page.update()
+
+    async def procesar_audio_async(ruta_wav: str):
+        try:
+            # 1. Speech-to-Text (Groq Whisper) en segundo plano
+            texto = await asyncio.to_thread(transcribir_audio, ruta_wav)
+            if not texto:
+                mostrar_banner_voz("No te he entendido bien. Inténtalo de nuevo.")
+                return
+
+            mostrar_banner_voz(f'"{texto}"')
+
+            # 2. Enrutamiento híbrido por intención
+            tiene_ruta = estado_app["datos_json"] is not None
+            intencion = await asyncio.to_thread(clasificar_intencion, texto, tiene_ruta)
+            print(f"[VOZ] Texto: '{texto}' -> Intención: {intencion}")
+            respuesta_voz = ""
+
+            if intencion == "crear_ruta":
+                mostrar_banner_voz("Creando tu itinerario...")
+                nuevo_json = await asyncio.to_thread(generar_itinerario, texto)
+                if nuevo_json:
+                    estado_app["datos_json"] = nuevo_json
+                    estado_app["dia_actual"] = 1
+                    estado_app["visitados"].clear()
+                    renderizar_vista_ruta()
+                    ir_a_pestana(0)
+                    respuesta_voz = f"Listo, he organizado tu itinerario para {nuevo_json.get('destino', 'tu viaje')}."
+                else:
+                    respuesta_voz = "Lo siento, hubo un problema al generar la ruta."
+
+            elif intencion == "modificar_ruta":
+                mostrar_banner_voz("Ajustando tu ruta...")
+                json_act = await asyncio.to_thread(modificar_itinerario, estado_app["datos_json"], texto)
+                if json_act:
+                    estado_app["datos_json"] = json_act
+                    renderizar_vista_ruta()
+                    ir_a_pestana(0)
+                    respuesta_voz = "He actualizado tu ruta con los cambios que me has pedido."
+                else:
+                    respuesta_voz = "No he podido aplicar ese cambio sobre tu ruta."
+
+            elif intencion == "buscar_lugar":
+                mostrar_banner_voz("Buscando recomendaciones cercanas...")
+                destino_actual = estado_app["datos_json"].get("destino", "Madrid") if estado_app["datos_json"] else "Madrid"
+                lugares_crudos = await asyncio.to_thread(buscar_lugares_por_texto, f"{texto} en {destino_actual}")
+                if lugares_crudos:
+                    recomendacion = await asyncio.to_thread(generar_recomendacion_contextual, texto, lugares_crudos)
+                    estado_app["ultimo_resultado_descubrir"] = recomendacion
+                    renderizar_vista_descubrir()
+                    ir_a_pestana(1)
+                    respuesta_voz = recomendacion
+                else:
+                    respuesta_voz = "No he encontrado sitios cercanos para esa búsqueda."
+
+            else:  # consulta_ruta
+                mostrar_banner_voz("Consultando tu itinerario...")
+                respuesta_voz = await asyncio.to_thread(responder_consulta_ruta, texto, estado_app["datos_json"])
+                mostrar_banner_voz(respuesta_voz)
+
+            # 3. Actualizamos la UI en el hilo principal y cedemos el turno antes de hablar
+            if respuesta_voz:
+                if intencion != "consulta_ruta":
+                    resumen = f'Nexa: {respuesta_voz[:90]}...' if len(respuesta_voz) > 90 else f'Nexa: {respuesta_voz}'
+                    mostrar_banner_voz(resumen, mostrando_audio=True)
+                else:
+                    mostrar_banner_voz(respuesta_voz, mostrando_audio=True)
+                await asyncio.sleep(0.05)
+                await asyncio.to_thread(hablar, respuesta_voz)
+
+        except Exception as ex:
+            print(f"[ERROR VOZ] {ex}")
+            mostrar_banner_voz("Ocurrió un error al procesar la voz.")
+        finally:
+            boton_silenciar.visible = False
+            estado_app["procesando_voz"] = False
+            actualizar_boton_voz()
+
+    def toggle_microfono(e):
+        if estado_app["procesando_voz"]:
+            return
+
+        if not estado_app["grabando"]:
+            estado_app["grabando"] = True
+            grabador.iniciar()
+            actualizar_boton_voz()
+            mostrar_banner_voz("Escuchando... Pulsa el botón rojo al terminar.")
+        else:
+            estado_app["grabando"] = False
+            estado_app["procesando_voz"] = True
+            ruta_wav = grabador.detener_y_guardar()
+            actualizar_boton_voz()
+            mostrar_banner_voz("Procesando audio...")
+
+            # Ejecuta la corrutina en el bucle principal de Flet
+            page.run_task(procesar_audio_async, ruta_wav)
+
+    # ==========================================
     # ACCIONES GLOBALES Y TEMA
     # ==========================================
     def reiniciar_viaje(e):
@@ -91,6 +261,7 @@ def main(page: ft.Page):
         estado_app["dia_actual"] = 1
         estado_app["visitados"].clear()
         campo_peticion_ruta.value = ""
+        banner_voz.visible = False
         renderizar_vista_ruta()
 
     def alternar_tema(e):
@@ -102,13 +273,18 @@ def main(page: ft.Page):
         vista_ruta.visible = (idx == 0)
         vista_descubrir.visible = (idx == 1)
         page.update()
+    
+    def ir_a_pestana(idx: int):
+        vista_ruta.visible = (idx == 0)
+        vista_descubrir.visible = (idx == 1)
+        page.navigation_bar.selected_index = idx
+        page.update()
 
     def aplicar_tema():
         es_oscuro = (estado_app["tema"] == "dark")
         page.theme_mode = ft.ThemeMode.DARK if es_oscuro else ft.ThemeMode.LIGHT
         page.bgcolor = t("bg")
 
-        # AppBar neutra con acento Nexa solo en iconos
         page.appbar = ft.AppBar(
             title=ft.Text("Nexa", weight=ft.FontWeight.BOLD, color=t("text")),
             center_title=True,
@@ -129,7 +305,6 @@ def main(page: ft.Page):
             ]
         )
 
-        # Barra de navegación minimalista
         page.navigation_bar = ft.NavigationBar(
             selected_index=0 if vista_ruta.visible else 1,
             bgcolor=t("surface"),
@@ -141,15 +316,13 @@ def main(page: ft.Page):
             ]
         )
 
-        # Botón flotante de voz con identidad Nexa
         page.floating_action_button = ft.FloatingActionButton(
             icon=ft.Icons.MIC,
             bgcolor=t("brand_highlight"),
             foreground_color=t("brand_on_highlight"),
-            on_click=lambda e: print("Micrófono pulsado - Fase 4 pendiente")
+            on_click=toggle_microfono
         )
 
-        # Estilos de inputs
         for campo in (campo_peticion_ruta, campo_busqueda_local):
             campo.border_color = t("border")
             campo.focused_border_color = t("brand_highlight")
@@ -215,7 +388,6 @@ def main(page: ft.Page):
         vista_ruta.controls.clear()
         datos = estado_app["datos_json"]
 
-        # ESTADO A: Formulario inicial
         if not datos or "ruta" not in datos:
             campo_peticion_ruta.label = "Dime tu plan de viaje"
             campo_peticion_ruta.hint_text = "Ej: Voy 3 días a Roma, quiero ver Trastevere."
@@ -223,7 +395,6 @@ def main(page: ft.Page):
             boton_generar = ft.Container(
                 content=ft.Row(
                     [
-                        # Icono de IA con color distintivo Nexa
                         ft.Icon(ft.Icons.AUTO_AWESOME, color=NEXA_MINT),
                         ft.Text("Generar Ruta", color=t("btn_text"), weight=ft.FontWeight.BOLD)
                     ],
@@ -253,7 +424,6 @@ def main(page: ft.Page):
             page.update()
             return
 
-        # ESTADO B: Ruta activa
         ruta_completa = datos["ruta"]
         total_dias = datos.get("duracion_dias", 1)
         destino = datos.get("destino", "Tu destino")
@@ -278,7 +448,6 @@ def main(page: ft.Page):
         )
         vista_ruta.controls.append(ft.Container(height=12))
 
-        # Selector horizontal libre de días
         chips_dias = []
         for d in range(1, total_dias + 1):
             es_activo = (d == estado_app["dia_actual"])
@@ -307,7 +476,6 @@ def main(page: ft.Page):
         vista_ruta.controls.append(ft.Row(controls=chips_dias, scroll=ft.ScrollMode.AUTO, spacing=8))
         vista_ruta.controls.append(ft.Container(height=20))
 
-        # Nodos de la ruta (Aquí vive la paleta Forest & Mint)
         ruta_dia = [p for p in ruta_completa if p.get("dia_asignado") == estado_app["dia_actual"]]
         primera_pendiente_idx = next(
             (i for i, p in enumerate(ruta_dia) if p["nombre"] not in estado_app["visitados"]),
@@ -389,7 +557,6 @@ def main(page: ft.Page):
                     )
                 )
 
-        # Panel inferior de ajuste conversacional
         vista_ruta.controls.append(ft.Container(height=20))
         vista_ruta.controls.append(ft.Divider(color=t("border")))
         vista_ruta.controls.append(ft.Container(height=10))
@@ -501,7 +668,7 @@ def main(page: ft.Page):
         ])
         page.update()
 
-    page.add(vista_ruta, vista_descubrir)
+    page.add(banner_voz, vista_ruta, vista_descubrir)
     aplicar_tema()
 
 if __name__ == "__main__":

@@ -47,7 +47,8 @@ if __name__ == "__main__":
     lng_prueba = -3.703339
     
     print("1. Consultando a Google Maps...")
-    resultados_google = buscar_lugares_cercanos(lat_prueba, lng_prueba, tipo_lugar="restaurant", radio_metros=300)
+    resultados_google = buscar_lugares_por_texto("Osteria Fortunata Roma")
+    #resultados_google = buscar_lugares_cercanos(lat_prueba, lng_prueba, tipo_lugar="restaurant", radio_metros=300)
     
     if resultados_google:
         print("2. Google Maps respondió con éxito. Pasando datos a Nexa (Groq)...\n")

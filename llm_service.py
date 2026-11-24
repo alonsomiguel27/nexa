@@ -147,12 +147,91 @@ def generar_recomendacion_contextual(preferencia_usuario: str, datos_google_maps
         print(f"Error en la generación de recomendación: {e}")
         return "Lo siento, tuve un problema al procesar los datos de los lugares."
 
+def clasificar_intencion(texto_usuario: str, tiene_ruta_activa: bool) -> str:
+    """
+    Enrutador híbrido: clasifica la petición del usuario en una de las 4 intenciones
+    del sistema: 'crear_ruta', 'modificar_ruta', 'buscar_lugar' o 'consulta_ruta'.
+    """
+    estado_ruta = "El usuario YA tiene una ruta activa en pantalla." if tiene_ruta_activa else "El usuario NO tiene ninguna ruta creada todavía."
+
+    try:
+        chat_completion = client.chat.completions.create(
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "Eres el enrutador de intenciones de Nexa, un asistente de viajes. "
+                        f"{estado_ruta}\n"
+                        "Clasifica la frase del usuario en EXACTAMENTE una de estas cuatro categorías:\n"
+                        "- 'crear_ruta': Quiere generar un itinerario nuevo desde cero (ej. 'Voy 3 días a Roma').\n"
+                        "- 'modificar_ruta': Quiere añadir, quitar o cambiar paradas de la ruta activa (ej. 'Añade una cafetería en el día 1', 'Quita el museo'). Si NO hay ruta activa, clasifícalo como 'crear_ruta'.\n"
+                        "- 'buscar_lugar': Pide recomendaciones de sitios reales donde comer, tomar café o visitar cerca (ej. 'Busco un italiano auténtico', '¿Dónde puedo tomar un buen café?').\n"
+                        "- 'consulta_ruta': Hace una pregunta informativa sobre su itinerario actual sin pedir cambios (ej. '¿Cuál es mi siguiente parada?', '¿Qué tengo el día 2?').\n\n"
+                        "Responde ÚNICAMENTE con un objeto JSON válido con la clave 'intencion'."
+                    )
+                },
+                {
+                    "role": "user",
+                    "content": texto_usuario
+                }
+            ],
+            model="openai/gpt-oss-120b",
+            response_format={"type": "json_object"},
+            temperature=0.0
+        )
+
+        resultado = json.loads(chat_completion.choices[0].message.content)
+        return resultado.get("intencion", "buscar_lugar")
+
+    except Exception as e:
+        print(f"Error en el enrutador de intenciones: {e}")
+        return "buscar_lugar"
+
+
+def responder_consulta_ruta(pregunta: str, itinerario_actual: dict) -> str:
+    """
+    Responde preguntas directas sobre el itinerario activo en lenguaje natural y breve
+    (optimizado para ser sintetizado posteriormente por voz).
+    """
+    if not itinerario_actual:
+        return "Todavía no tienes ninguna ruta activa. Dime a dónde quieres viajar y te la preparo."
+
+    try:
+        itinerario_str = json.dumps(itinerario_actual, ensure_ascii=False)
+        respuesta = client.chat.completions.create(
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "Eres Nexa, un asistente de viaje por voz. Responde a la pregunta del usuario "
+                        "basándote estrictamente en el itinerario JSON proporcionado. "
+                        "Sé muy conciso, natural y directo (máximo 2 o 3 frases, sin tablas ni markdown), "
+                        "ya que tu respuesta se leerá en voz alta."
+                    )
+                },
+                {
+                    "role": "user",
+                    "content": f"Itinerario actual:\n{itinerario_str}\n\nPregunta: {pregunta}"
+                }
+            ],
+            model="openai/gpt-oss-120b",
+            temperature=0.4,
+            max_tokens=150
+        )
+        return respuesta.choices[0].message.content.strip()
+    except Exception as e:
+        print(f"Error al responder consulta de ruta: {e}")
+        return "Lo siento, no he podido consultar los detalles de tu ruta en este momento."
+
 # --- Bloque de prueba (solo se ejecuta si lanzas este script directamente) ---
 if __name__ == "__main__":
-    print("Conectando con Groq y generando ruta mediante petición libre...")
-    resultado = generar_itinerario("Voy 3 días a Roma y quiero ver el Trastevere")
-    
-    if resultado:
-        print("\n¡Ruta generada y validada con éxito!")
-        # Imprimimos el resultado formateado para comprobarlo
-        print(json.dumps(resultado, indent=2, ensure_ascii=False))
+    pruebas = [
+        ("Voy 3 días a Florencia y quiero ver el Duomo", False),
+        ("añade una cafetería en el día uno de mi ruta por roma", True),
+        ("Quiero un sitio auténtico de comida italiana cerca de aquí", True),
+        ("¿Qué paradas tengo previstas para el día 2?", True),
+    ]
+
+    for frase, ruta_activa in pruebas:
+        intencion = clasificar_intencion(frase, ruta_activa)
+        print(f"Frase: '{frase}' (Ruta activa: {ruta_activa}) -> [{intencion}]")
