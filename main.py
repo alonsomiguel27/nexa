@@ -1,26 +1,29 @@
 import asyncio
 import flet as ft
+import flet_geolocator as ftg
 from llm_service import (
     generar_itinerario,
     modificar_itinerario,
     generar_recomendacion_contextual,
     clasificar_intencion,
-    responder_consulta_ruta
+    responder_consulta_ruta,
+    generar_explicacion_monumento
 )
-from maps_service import buscar_lugares_por_texto
+from maps_service import buscar_lugares_por_texto, obtener_nombre_ubicacion, obtener_coordenadas_lugar, calcular_distancia_texto
 from audio_service import GrabadorAudio, transcribir_audio, hablar, detener_audio
+from vision_service import analizar_imagen_monumento
 
-# ==========================================
-# IDENTIDAD DE MARCA (Forest & Mint)
-# ==========================================
+
+#paleta de colores propia de Nexa (Forest & Mint)
+
 NEXA_DARK_GREEN = "#102A26"
 NEXA_GREEN = "#287C68"
 NEXA_MINT = "#A7DCCB"
 NEXA_CREAM = "#F1EFE6"
 
-# ==========================================
-# PALETAS NEUTRAS (Lienzo Minimalista)
-# ==========================================
+
+# paletas de colores para modo oscuro y modo claro, con colores de fondo, superficie, borde, texto y botones adaptados a cada tema.
+
 THEMES = {
     "dark": {
         "bg": "#0F1111",
@@ -54,13 +57,22 @@ def main(page: ft.Page):
     page.padding = 20
 
     grabador = GrabadorAudio()
+    file_picker = ft.FilePicker()
+    geolocator = ftg.Geolocator()
+    page.services.extend([file_picker, geolocator])
 
     estado_app = {
         "tema": "dark",
         "datos_json": None,
         "dia_actual": 1,
         "visitados": set(),
+        "ubicacion_gps": None,          #nodo simulado
+        "coordenadas_reales": None,     #tupla (lat, lon) del GPS real
+        "nombre_ubicacion_real": None,  #nombre legible de la ubicación real
+        "distancia_siguiente": None,      #distancia al siguiente punto de interés
         "ultimo_resultado_descubrir": None,
+        "ultima_imagen_descubrir": None,
+        "historial": [],
         "grabando": False,
         "procesando_voz": False
     }
@@ -68,12 +80,94 @@ def main(page: ft.Page):
     def t(key: str) -> str:
         return THEMES[estado_app["tema"]][key]
 
-    # ==========================================
-    # BANNER DE ESTADO DE VOZ
-    # ==========================================
+    def registrar_historial(rol: str, contenido: str):
+        
+#registra un mensaje en el historial de la conversación, manteniendo solo los últimos 8 mensajes para no saturar la memoria y el contexto del modelo de lenguaje.
+        
+        if not contenido:
+            return
+        estado_app["historial"].append({"role": rol, "content": contenido})
+        if len(estado_app["historial"]) > 8:
+            estado_app["historial"] = estado_app["historial"][-8:]
+
+    def obtener_contexto_ubicacion() -> str:
+        
+#devuelve un texto descriptivo de la ubicación actual del usuario, ya sea usando coordenadas GPS reales si están disponibles, o la ubicación simulada basada en la ruta activa y el destino del viaje.
+        
+        if estado_app["coordenadas_reales"]:
+            nombre = estado_app["nombre_ubicacion_real"] or "tu ubicación actual"
+            return f"cerca de {nombre}"
+        destino = estado_app["datos_json"].get("destino", "Madrid") if estado_app["datos_json"] else "Madrid"
+        gps = estado_app["ubicacion_gps"]
+        return f"cerca de {gps}, {destino}" if gps else f"en {destino}"
+
+    def ejecutar_busqueda_places(peticion: str) -> list:
+        
+#lanza búsqueda mediante Google Places APi usando locationBias reales si hay GPS activo, o texto simulado basado en la ubicación de la ruta activa y el destino del viaje.
+
+        if estado_app["coordenadas_reales"]:
+            lat, lon = estado_app["coordenadas_reales"]
+            return buscar_lugares_por_texto(peticion, lat=lat, lon=lon)
+        return buscar_lugares_por_texto(f"{peticion} {obtener_contexto_ubicacion()}")
+
+    def cambiar_ubicacion_gps(e):
+        
+#cambia la ubicación simulada de GPS a la seleccionada por el usuario en la ruta activa, y reinicia las coordenadas reales y la distancia al siguiente punto de interés para reflejar el cambio de contexto.
+        
+        estado_app["ubicacion_gps"] = e.control.value
+        estado_app["coordenadas_reales"] = None
+        estado_app["nombre_ubicacion_real"] = None
+        estado_app["distancia_siguiente"] = None
+        renderizar_vista_ruta()
+        renderizar_vista_descubrir()
+
+    async def activar_gps_real(e):
+        
+#obtiene la ubicación GPS real del usuario mediante permisos de geolocalización
+        
+        try:
+            mostrar_banner_voz("Obteniendo ubicación GPS")
+            await geolocator.request_permission()
+            pos = await geolocator.get_current_position()
+            estado_app["coordenadas_reales"] = (pos.latitude, pos.longitude)
+
+            nombre = await asyncio.to_thread(obtener_nombre_ubicacion, pos.latitude, pos.longitude)
+            estado_app["nombre_ubicacion_real"] = nombre
+            estado_app["distancia_siguiente"] = None
+
+            #si hay ruta activa, calculamos la distancia a la primera parada pendiente del día
+            if estado_app["datos_json"] and "ruta" in estado_app["datos_json"]:
+                destino = estado_app["datos_json"].get("destino", "")
+                ruta_dia = [
+                    p for p in estado_app["datos_json"]["ruta"]
+                    if p.get("dia_asignado") == estado_app["dia_actual"]
+                ]
+                siguiente = next(
+                    (p["nombre"] for p in ruta_dia if p["nombre"] not in estado_app["visitados"]),
+                    None
+                )
+                if siguiente:
+                    coords_dest = await asyncio.to_thread(obtener_coordenadas_lugar, f"{siguiente}, {destino}")
+                    if coords_dest:
+                        estado_app["distancia_siguiente"] = calcular_distancia_texto(
+                            pos.latitude, pos.longitude, coords_dest[0], coords_dest[1]
+                        )
+
+            mostrar_banner_voz(f"Ubicación GPS: {nombre}")
+            renderizar_vista_ruta()
+            renderizar_vista_descubrir()
+        except Exception as ex:
+            print(f"[ERROR GPS] {ex}")
+            mostrar_banner_voz("No se pudo obtener la ubicacion GPS. Revisa los permisos de ubicación.")
+
+    #banner de estado de voz
+
     texto_banner_voz = ft.Text("", size=13, expand=True)
 
     def silenciar_nexa(e):
+        
+#detiene la reproducción de voz de Nexa y oculta el banner de estado de voz.
+        
         detener_audio()
         boton_silenciar.visible = False
         page.update()
@@ -104,6 +198,9 @@ def main(page: ft.Page):
     )
 
     def mostrar_banner_voz(mensaje: str, visible: bool = True, mostrando_audio: bool = False):
+        
+#muestra un banner de estado de voz con el mensaje dado, y opcionalmente muestra un icono de audio si Nexa está hablando
+        
         texto_banner_voz.value = mensaje
         texto_banner_voz.color = t("text")
         boton_silenciar.visible = mostrando_audio
@@ -117,9 +214,8 @@ def main(page: ft.Page):
         banner_voz.visible = visible
         page.update()
 
-    # ==========================================
-    # VISTAS (PANTALLAS)
-    # ==========================================
+    #diferentes pantallas de la interfaz: vista de ruta y vista de descubrimiento, que se muestran u ocultan según la pestaña activa.
+
     vista_ruta = ft.Column(expand=True, visible=True, scroll=ft.ScrollMode.AUTO, spacing=0)
     vista_descubrir = ft.Column(expand=True, visible=False, scroll=ft.ScrollMode.AUTO, spacing=15)
 
@@ -133,17 +229,19 @@ def main(page: ft.Page):
 
     campo_busqueda_local = ft.TextField(
         label="¿Qué te apetece?",
-        hint_text="Ej: Un restaurante italiano por Gran Vía",
+        hint_text="Ej: Una cafetería cerca",
         multiline=True,
         border_radius=10
     )
 
     contenedor_resultados = ft.Column(spacing=15)
 
-    # ==========================================
-    # FLUJO CONVERSACIONAL POR VOZ (FASE 4.4)
-    # ==========================================
+#flujo por voz: grabación, transcripción, clasificación de intención, generación de respuesta y síntesis de voz.
+
     def actualizar_boton_voz():
+        
+#actualiza el estado visual del botón de voz según si se está grabando, procesando o inactivo, cambiando el icono y los colores para reflejar la acción actual.
+        
         if estado_app["grabando"]:
             page.floating_action_button.icon = ft.Icons.STOP
             page.floating_action_button.bgcolor = ft.Colors.RED_400
@@ -159,8 +257,10 @@ def main(page: ft.Page):
         page.update()
 
     async def procesar_audio_async(ruta_wav: str):
+        
+#de manera asíncrona para no bloquear la interfaz y permite que el usuario siga interactuando mientras se realiza todo el flujo de voz
+        
         try:
-            # 1. Speech-to-Text (Groq Whisper) en segundo plano
             texto = await asyncio.to_thread(transcribir_audio, ruta_wav)
             if not texto:
                 mostrar_banner_voz("No te he entendido bien. Inténtalo de nuevo.")
@@ -168,42 +268,52 @@ def main(page: ft.Page):
 
             mostrar_banner_voz(f'"{texto}"')
 
-            # 2. Enrutamiento híbrido por intención
             tiene_ruta = estado_app["datos_json"] is not None
-            intencion = await asyncio.to_thread(clasificar_intencion, texto, tiene_ruta)
+            historial_actual = list(estado_app["historial"])
+            intencion = await asyncio.to_thread(clasificar_intencion, texto, tiene_ruta, historial_actual)
             print(f"[VOZ] Texto: '{texto}' -> Intención: {intencion}")
             respuesta_voz = ""
 
             if intencion == "crear_ruta":
-                mostrar_banner_voz("Creando tu itinerario...")
+                mostrar_banner_voz("Creando itinerario ajustado a tu plan")
                 nuevo_json = await asyncio.to_thread(generar_itinerario, texto)
                 if nuevo_json:
                     estado_app["datos_json"] = nuevo_json
                     estado_app["dia_actual"] = 1
                     estado_app["visitados"].clear()
+                    estado_app["historial"].clear()
+                    estado_app["coordenadas_reales"] = None
+                    ruta_lista = nuevo_json.get("ruta", [])
+                    estado_app["ubicacion_gps"] = ruta_lista[0]["nombre"] if ruta_lista else None
                     renderizar_vista_ruta()
+                    renderizar_vista_descubrir()
                     ir_a_pestana(0)
                     respuesta_voz = f"Listo, he organizado tu itinerario para {nuevo_json.get('destino', 'tu viaje')}."
                 else:
                     respuesta_voz = "Lo siento, hubo un problema al generar la ruta."
 
             elif intencion == "modificar_ruta":
-                mostrar_banner_voz("Ajustando tu ruta...")
-                json_act = await asyncio.to_thread(modificar_itinerario, estado_app["datos_json"], texto)
+                mostrar_banner_voz("Ajustando tu ruta para adaptarla a tus cambios")
+                json_act = await asyncio.to_thread(
+                    modificar_itinerario, estado_app["datos_json"], texto, historial_actual
+                )
                 if json_act:
                     estado_app["datos_json"] = json_act
                     renderizar_vista_ruta()
+                    renderizar_vista_descubrir()
                     ir_a_pestana(0)
                     respuesta_voz = "He actualizado tu ruta con los cambios que me has pedido."
                 else:
                     respuesta_voz = "No he podido aplicar ese cambio sobre tu ruta."
 
             elif intencion == "buscar_lugar":
-                mostrar_banner_voz("Buscando recomendaciones cercanas...")
-                destino_actual = estado_app["datos_json"].get("destino", "Madrid") if estado_app["datos_json"] else "Madrid"
-                lugares_crudos = await asyncio.to_thread(buscar_lugares_por_texto, f"{texto} en {destino_actual}")
+                mostrar_banner_voz("Buscando recomendaciones cercanas")
+                lugares_crudos = await asyncio.to_thread(ejecutar_busqueda_places, texto)
                 if lugares_crudos:
-                    recomendacion = await asyncio.to_thread(generar_recomendacion_contextual, texto, lugares_crudos)
+                    recomendacion = await asyncio.to_thread(
+                        generar_recomendacion_contextual, texto, lugares_crudos, historial_actual
+                    )
+                    estado_app["ultima_imagen_descubrir"] = None
                     estado_app["ultimo_resultado_descubrir"] = recomendacion
                     renderizar_vista_descubrir()
                     ir_a_pestana(1)
@@ -211,15 +321,28 @@ def main(page: ft.Page):
                 else:
                     respuesta_voz = "No he encontrado sitios cercanos para esa búsqueda."
 
-            else:  # consulta_ruta
-                mostrar_banner_voz("Consultando tu itinerario...")
-                respuesta_voz = await asyncio.to_thread(responder_consulta_ruta, texto, estado_app["datos_json"])
+            else:  #consulta_ruta
+                mostrar_banner_voz("Consultando tu itinerario")
+                ubicacion_texto = (
+                    f"Coordenadas reales {estado_app['coordenadas_reales']}"
+                    if estado_app["coordenadas_reales"]
+                    else estado_app["ubicacion_gps"]
+                )
+                respuesta_voz = await asyncio.to_thread(
+                    responder_consulta_ruta,
+                    texto,
+                    estado_app["datos_json"],
+                    ubicacion_texto,
+                    historial_actual
+                )
                 mostrar_banner_voz(respuesta_voz)
 
-            # 3. Actualizamos la UI en el hilo principal y cedemos el turno antes de hablar
+            registrar_historial("user", texto)
+            registrar_historial("assistant", respuesta_voz)
+
             if respuesta_voz:
                 if intencion != "consulta_ruta":
-                    resumen = f'Nexa: {respuesta_voz[:90]}...' if len(respuesta_voz) > 90 else f'Nexa: {respuesta_voz}'
+                    resumen = f'Nexa: {respuesta_voz[:90]}' if len(respuesta_voz) > 90 else f'Nexa: {respuesta_voz}'
                     mostrar_banner_voz(resumen, mostrando_audio=True)
                 else:
                     mostrar_banner_voz(respuesta_voz, mostrando_audio=True)
@@ -235,6 +358,9 @@ def main(page: ft.Page):
             actualizar_boton_voz()
 
     def toggle_microfono(e):
+        
+#inicia o detiene la grabación de voz del usuario, y si se detiene, inicia el procesamiento asíncrono del audio para transcripción, clasificación de intención y generación de respuesta.
+        
         if estado_app["procesando_voz"]:
             return
 
@@ -250,37 +376,59 @@ def main(page: ft.Page):
             actualizar_boton_voz()
             mostrar_banner_voz("Procesando audio...")
 
-            # Ejecuta la corrutina en el bucle principal de Flet
             page.run_task(procesar_audio_async, ruta_wav)
 
-    # ==========================================
-    # ACCIONES GLOBALES Y TEMA
-    # ==========================================
+
+#funciones de la interfaz y eventos de usuario
+
     def reiniciar_viaje(e):
+        
+#reinicia el estado de la aplicación, borrando la ruta activa, el historial y las coordenadas GPS, y vuelve a la vista inicial para que el usuario pueda crear un nuevo itinerario desde cero.
+        
         estado_app["datos_json"] = None
+        estado_app["ubicacion_gps"] = None
+        estado_app["coordenadas_reales"] = None
         estado_app["dia_actual"] = 1
+        estado_app["nombre_ubicacion_real"] = None
+        estado_app["distancia_siguiente"] = None
         estado_app["visitados"].clear()
+        estado_app["historial"].clear()
+        estado_app["ultimo_resultado_descubrir"] = None
+        estado_app["ultima_imagen_descubrir"] = None
         campo_peticion_ruta.value = ""
         banner_voz.visible = False
         renderizar_vista_ruta()
+        renderizar_vista_descubrir()
 
     def alternar_tema(e):
+        
+#cambia entre el tema oscuro y el tema claro de la aplicación, actualizando los colores de fondo, superficie, texto y botones para reflejar la elección del usuario.
+        
         estado_app["tema"] = "light" if estado_app["tema"] == "dark" else "dark"
         aplicar_tema()
 
     def cambiar_pestana(e):
+        
+#cambia la pestaña activa de la interfaz entre la vista de ruta y la vista de descubrimiento según la selección del usuario en la barra de navegación inferior.
+        
         idx = e.control.selected_index
         vista_ruta.visible = (idx == 0)
         vista_descubrir.visible = (idx == 1)
         page.update()
-    
+
     def ir_a_pestana(idx: int):
+        
+#cambia la pestaña activa de la interfaz a la indicada por el índice, mostrando la vista correspondiente y actualizando la barra de navegación inferior para reflejar la selección.
+        
         vista_ruta.visible = (idx == 0)
         vista_descubrir.visible = (idx == 1)
         page.navigation_bar.selected_index = idx
         page.update()
 
     def aplicar_tema():
+        
+#aplica los colores del tema actual a toda la interfaz
+        
         es_oscuro = (estado_app["tema"] == "dark")
         page.theme_mode = ft.ThemeMode.DARK if es_oscuro else ft.ThemeMode.LIGHT
         page.bgcolor = t("bg")
@@ -333,10 +481,13 @@ def main(page: ft.Page):
         renderizar_vista_ruta()
         renderizar_vista_descubrir()
 
-    # ==========================================
-    # PESTAÑA 1: RUTA DINÁMICA
-    # ==========================================
+
+#ventana 1: vista de ruta, donde se muestra el itinerario generado, los días del viaje, las paradas y la posibilidad de marcar paradas como visitadas.
+
     def toggle_parada(e, nombre_parada):
+        
+#marca o desmarca una parada como visitada en la ruta activa, actualizando el estado de la aplicación y recalculando el porcentaje de paradas completadas para reflejar el progreso del viaje
+        
         if nombre_parada in estado_app["visitados"]:
             estado_app["visitados"].remove(nombre_parada)
         else:
@@ -344,10 +495,16 @@ def main(page: ft.Page):
         renderizar_vista_ruta()
 
     def seleccionar_dia(e, dia):
+        
+#cambia el día activo de la ruta, mostrando las paradas correspondientes a ese día y actualizando el estado de la aplicación para reflejar la selección del usuario.
+        
         estado_app["dia_actual"] = dia
         renderizar_vista_ruta()
 
     def procesar_peticion_ruta(e):
+        
+#procesa la petición del usuario para crear o modificar un itinerario turístico, generando un nuevo JSON de ruta o actualizando el existente según la solicitud, y actualizando la interfaz para reflejar los cambios.
+        
         peticion = campo_peticion_ruta.value.strip()
         if not peticion:
             return
@@ -375,16 +532,31 @@ def main(page: ft.Page):
                 estado_app["datos_json"] = nuevo_json
                 estado_app["dia_actual"] = 1
                 estado_app["visitados"].clear()
+                estado_app["historial"].clear()
+                estado_app["coordenadas_reales"] = None
+                ruta_lista = nuevo_json.get("ruta", [])
+                estado_app["ubicacion_gps"] = ruta_lista[0]["nombre"] if ruta_lista else None
+                registrar_historial("user", peticion)
+                registrar_historial("assistant", f"Itinerario creado para {nuevo_json.get('destino', 'tu viaje')}.")
                 campo_peticion_ruta.value = ""
+                renderizar_vista_descubrir()
         else:
-            json_actualizado = modificar_itinerario(estado_app["datos_json"], peticion)
+            json_actualizado = modificar_itinerario(
+                estado_app["datos_json"], peticion, estado_app["historial"]
+            )
             if json_actualizado:
                 estado_app["datos_json"] = json_actualizado
+                registrar_historial("user", peticion)
+                registrar_historial("assistant", "Ruta actualizada con los cambios solicitados.")
                 campo_peticion_ruta.value = ""
+                renderizar_vista_descubrir()
 
         renderizar_vista_ruta()
 
     def renderizar_vista_ruta():
+        
+#renderiza la vista de ruta, mostrando el itinerario actual, los días del viaje, las paradas y el progreso del usuario, o bien un formulario para crear un nuevo itinerario si no hay datos disponibles.
+        
         vista_ruta.controls.clear()
         datos = estado_app["datos_json"]
 
@@ -474,7 +646,79 @@ def main(page: ft.Page):
             )
 
         vista_ruta.controls.append(ft.Row(controls=chips_dias, scroll=ft.ScrollMode.AUTO, spacing=8))
-        vista_ruta.controls.append(ft.Container(height=20))
+        vista_ruta.controls.append(ft.Container(height=12))
+
+        nombres_paradas = [p["nombre"] for p in ruta_completa]
+        if estado_app["ubicacion_gps"] not in nombres_paradas:
+            estado_app["ubicacion_gps"] = nombres_paradas[0] if nombres_paradas else None
+
+        opciones_gps = [
+            ft.dropdown.Option(key=p["nombre"], text=f"Día {p.get('dia_asignado', 1)} · {p['nombre']}")
+            for p in ruta_completa
+        ]
+        selector_gps = ft.Dropdown(
+            label=" Ubicación GPS",
+            value=estado_app["ubicacion_gps"],
+            options=opciones_gps,
+            border_color=t("border"),
+            focused_border_color=t("brand_highlight"),
+            bgcolor=t("surface"),
+            color=t("text"),
+            text_size=13,
+            border_radius=10,
+            expand=True,
+            on_select=cambiar_ubicacion_gps
+        )
+
+        gps_real_activo = estado_app["coordenadas_reales"] is not None
+        boton_gps_real = ft.IconButton(
+            icon=ft.Icons.MY_LOCATION,
+            icon_color=t("brand_on_highlight") if gps_real_activo else t("brand_highlight"),
+            bgcolor=t("brand_highlight") if gps_real_activo else t("surface"),
+            tooltip="Usar mi ubicación GPS",
+            on_click=activar_gps_real
+        )
+
+        vista_ruta.controls.append(
+            ft.Row(controls=[selector_gps, boton_gps_real], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+        )
+        if gps_real_activo:
+            nombre = estado_app["nombre_ubicacion_real"] or "tu ubicación actual"
+            ruta_dia_tmp = [p for p in ruta_completa if p.get("dia_asignado") == estado_app["dia_actual"]]
+            siguiente = next(
+                (p["nombre"] for p in ruta_dia_tmp if p["nombre"] not in estado_app["visitados"]),
+                None
+            )
+            if siguiente:
+                verbo = "comenzar" if len(estado_app["visitados"]) == 0 else "continuar"
+                dist = f" (a {estado_app['distancia_siguiente']})" if estado_app["distancia_siguiente"] else ""
+                msg_gps = f"Estás en {nombre}. Dirígete hacia {siguiente}{dist} para {verbo} el itinerario."
+            else:
+                msg_gps = f"Estás en {nombre}. ¡Has completado todas las paradas de hoy!"
+
+            vista_ruta.controls.append(
+                ft.Container(
+                    content=ft.Row(
+                        controls=[
+                            ft.Icon(ft.Icons.NAVIGATION_ROUNDED, size=16, color=t("brand_highlight")),
+                            ft.Text(msg_gps, size=12, color=t("text"), expand=True)
+                        ],
+                        spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.START
+                    ),
+                    bgcolor=t("surface"),
+                    border=ft.border.Border(
+                        top=ft.border.BorderSide(1, t("brand_highlight")),
+                        right=ft.border.BorderSide(1, t("brand_highlight")),
+                        bottom=ft.border.BorderSide(1, t("brand_highlight")),
+                        left=ft.border.BorderSide(1, t("brand_highlight"))
+                    ),
+                    padding=10,
+                    border_radius=10,
+                    margin=ft.margin.Margin(top=8, bottom=0, left=0, right=0)
+                )
+            )
+        vista_ruta.controls.append(ft.Container(height=16))
 
         ruta_dia = [p for p in ruta_completa if p.get("dia_asignado") == estado_app["dia_actual"]]
         primera_pendiente_idx = next(
@@ -518,6 +762,8 @@ def main(page: ft.Page):
                 etiqueta = None
 
             textos = [ft.Text(parada["nombre"], weight=ft.FontWeight.BOLD, size=16, color=color_titulo)]
+            if not gps_real_activo and parada["nombre"] == estado_app["ubicacion_gps"]:
+                textos.append(ft.Text(" ESTÁS AQUÍ (GPS)", size=10, color=NEXA_MINT, weight=ft.FontWeight.BOLD))
             if etiqueta:
                 textos.append(etiqueta)
             textos.append(ft.Text(parada["descripcion_corta"], size=13, color=color_desc))
@@ -594,10 +840,13 @@ def main(page: ft.Page):
 
         page.update()
 
-    # ==========================================
-    # PESTAÑA 2: DESCUBRIR (RAG Google Maps)
-    # ==========================================
+
+#ventana 2: vista de descubrimiento, donde se pueden buscar recomendaciones de lugares cercanos o analizar fotos de monumentos para obtener información contextual.
+
     def solicitar_recomendacion(e):
+        
+#solicita una recomendación de lugares cercanos según la petición del usuario
+        
         peticion = campo_busqueda_local.value.strip()
         if not peticion:
             return
@@ -606,20 +855,97 @@ def main(page: ft.Page):
         contenedor_resultados.controls.append(
             ft.Container(content=ft.ProgressRing(color=t("brand_highlight")), alignment=ft.alignment.Alignment(0, 0), padding=50)
         )
-        page.update()
+        page.update() #muestra un indicador de progreso mientras se realiza la búsqueda
 
-        destino_actual = estado_app["datos_json"].get("destino", "Madrid") if estado_app["datos_json"] else "Madrid"
-        lugares_crudos = buscar_lugares_por_texto(f"{peticion} en {destino_actual}")
+        lugares_crudos = ejecutar_busqueda_places(peticion) #realiza la búsqueda de lugares cercanos usando la API de Google Places
 
         if lugares_crudos:
-            estado_app["ultimo_resultado_descubrir"] = generar_recomendacion_contextual(peticion, lugares_crudos)
+            recomendacion = generar_recomendacion_contextual(
+                peticion, lugares_crudos, estado_app["historial"]
+            )
+            estado_app["ultima_imagen_descubrir"] = None
+            estado_app["ultimo_resultado_descubrir"] = recomendacion
+            registrar_historial("user", peticion)
+            registrar_historial("assistant", recomendacion)
         else:
             estado_app["ultimo_resultado_descubrir"] = "No se encontraron sitios o falló la conexión con Google."
 
         renderizar_vista_descubrir()
 
+    async def analizar_foto_click(e):
+        
+#de manera asíncrona para no bloquear la interfaz, permite al usuario seleccionar una foto de un monumento y luego analiza la imagen usando la API de Cloud Vision para obtener información contextual sobre el monumento detectado
+        
+        try:
+            archivos = await file_picker.pick_files(
+                dialog_title="Muestra el monumento que quieres descubrir",
+                file_type=ft.FilePickerFileType.IMAGE,
+                allow_multiple=False
+            )
+            if not archivos:
+                return
+
+            ruta_imagen = archivos[0].path
+            if not ruta_imagen:
+                return
+
+            contenedor_resultados.controls.clear()
+            contenedor_resultados.controls.append(
+                ft.Container(
+                    content=ft.Column(
+                        [
+                            ft.ProgressRing(color=t("brand_highlight")),
+                            ft.Text("Analizando imagen y obteniendo información", color=t("text_muted"))
+                        ],
+                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                        spacing=12
+                    ),
+                    alignment=ft.alignment.Alignment(0, 0),
+                    padding=40
+                )
+            )
+            page.update()
+
+            datos_vision = await asyncio.to_thread(analizar_imagen_monumento, ruta_imagen)
+            destino_actual = estado_app["datos_json"].get("destino") if estado_app["datos_json"] else None
+            explicacion = await asyncio.to_thread(generar_explicacion_monumento, datos_vision, destino_actual)
+
+            estado_app["ultima_imagen_descubrir"] = ruta_imagen
+            estado_app["ultimo_resultado_descubrir"] = explicacion
+
+            monumentos = datos_vision.get("monumentos", []) if datos_vision else []
+            nombre_detectado = monumentos[0] if monumentos else "una imagen de viaje"
+            registrar_historial("user", f"He analizado una foto de {nombre_detectado}.")
+            registrar_historial("assistant", explicacion)
+
+            renderizar_vista_descubrir()
+
+        except Exception as ex:
+            print(f"[ERROR VISION] {ex}")
+            estado_app["ultimo_resultado_descubrir"] = "No se pudo analizar la imagen seleccionada."
+            renderizar_vista_descubrir()
+
     def renderizar_vista_descubrir():
+        
+#renderiza la vista de descubrimiento, mostrando el campo de búsqueda, los botones para buscar o analizar fotos, y los resultados obtenidos de la última búsqueda o análisis de imagen, incluyendo texto e imágenes si están disponibles.
+        
         vista_descubrir.controls.clear()
+
+        gps_real_activo = estado_app["coordenadas_reales"] is not None
+        fila_ubicacion = ft.Row(
+            controls=[
+                ft.Text(f" Buscando {obtener_contexto_ubicacion()}", size=12, color=t("brand_highlight"), expand=True),
+                ft.IconButton(
+                    icon=ft.Icons.MY_LOCATION,
+                    icon_size=18,
+                    icon_color=t("brand_on_highlight") if gps_real_activo else t("brand_highlight"),
+                    bgcolor=t("brand_highlight") if gps_real_activo else t("surface"),
+                    tooltip="Usar mi ubicación GPS real",
+                    on_click=activar_gps_real
+                )
+            ],
+            vertical_alignment=ft.CrossAxisAlignment.CENTER
+        )
 
         boton_buscar_local = ft.Container(
             content=ft.Row(
@@ -638,11 +964,43 @@ def main(page: ft.Page):
             ),
             padding=15,
             border_radius=10,
+            expand=True,
             on_click=solicitar_recomendacion,
             ink=True
         )
 
+        boton_foto = ft.Container(
+            content=ft.Row(
+                [
+                    ft.Icon(ft.Icons.CAMERA_ALT, color=NEXA_MINT),
+                    ft.Text("Foto", color=t("btn_text"), weight=ft.FontWeight.BOLD)
+                ],
+                alignment=ft.MainAxisAlignment.CENTER
+            ),
+            bgcolor=t("btn_bg"),
+            border=ft.border.Border(
+                top=ft.border.BorderSide(1, t("border")),
+                right=ft.border.BorderSide(1, t("border")),
+                bottom=ft.border.BorderSide(1, t("border")),
+                left=ft.border.BorderSide(1, t("border"))
+            ),
+            padding=15,
+            border_radius=10,
+            on_click=analizar_foto_click,
+            ink=True
+        )
+
         contenedor_resultados.controls.clear()
+        if estado_app["ultima_imagen_descubrir"]:
+            contenedor_resultados.controls.append(
+                ft.Image(
+                    src=estado_app["ultima_imagen_descubrir"],
+                    width=360,
+                    height=180,
+                    border_radius=10
+                )
+            )
+
         if estado_app["ultimo_resultado_descubrir"]:
             contenedor_resultados.controls.append(
                 ft.Container(
@@ -661,10 +1019,12 @@ def main(page: ft.Page):
 
         vista_descubrir.controls.extend([
             ft.Text("Explora tu alrededor", size=24, weight=ft.FontWeight.BOLD, color=t("text")),
+            fila_ubicacion,
             campo_busqueda_local,
-            boton_buscar_local,
+            ft.Row(controls=[boton_buscar_local, boton_foto], spacing=10),
             ft.Divider(color=t("border")),
-            contenedor_resultados
+            contenedor_resultados,
+            ft.Container(height=70)
         ])
         page.update()
 

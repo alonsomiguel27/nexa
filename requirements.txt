@@ -3,3 +3,4 @@ flet == 1.1.2
 python-dotenv == 1.2.4
 numpy == 2.5.5
 sounddevice == 0.5.6
+flet-geolocator == 1.1.2

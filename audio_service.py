@@ -24,10 +24,9 @@ client = Groq(api_key=groq_key)
 
 
 class GrabadorAudio:
-    """
-    Gestiona la grabación de audio desde el micrófono de forma no bloqueante
-    (preparado para iniciar/detener con el botón flotante de Flet).
-    """
+    
+# Gestiona la grabación de audio desde el micrófono de forma no bloqueante (se puede iniciar/detener)
+
     def __init__(self, frecuencia: int = 16000, canales: int = 1):
         self.frecuencia = frecuencia
         self.canales = canales
@@ -52,7 +51,9 @@ class GrabadorAudio:
         self.stream.start()
 
     def detener_y_guardar(self) -> str:
-        """Detiene la grabación y guarda un archivo .wav temporal. Devuelve su ruta."""
+        
+#detiene la grabación y guarda un archivo .wav temporal para su posterior transcripción. Devuelve la ruta del archivo .wav generado.
+
         if not self.grabando:
             return None
 
@@ -76,9 +77,9 @@ class GrabadorAudio:
 
 
 def transcribir_audio(ruta_archivo: str) -> str:
-    """
-    Envía un archivo .wav a Groq Whisper y devuelve el texto transcrito en español.
-    """
+    
+#transcribe un archivo de audio .wav usando Groq Whisper y devuelve el texto en español
+
     if not ruta_archivo or not os.path.exists(ruta_archivo):
         return ""
 
@@ -96,17 +97,18 @@ def transcribir_audio(ruta_archivo: str) -> str:
         return ""
 
 def limpiar_texto_para_voz(texto: str) -> str:
-    """Elimina símbolos de Markdown para que la voz no lea asteriscos ni almohadillas."""
+    
+#limpia el texto eliminando símbolos de Markdown y caracteres especiales para que la síntesis de voz no los lea y producir una salida más limpia y natural
+
     texto = re.sub(r"[*_#`]", "", texto)
     texto = re.sub(r"\s+", " ", texto).strip()
     return texto
 
 
 def hablar(texto: str):
-    """
-    Sintetiza texto a voz usando Google Cloud Text-to-Speech (voz neuronal en español)
-    y lo reproduce directamente mediante sounddevice.
-    """
+    
+#sintetiza texto a voz usando Google Cloud Text-to-Speech y lo reproduce directamente mediante sounddevice.
+
     if not texto or not google_api_key:
         print("Error: Falta el texto o GOOGLE_MAPS_API_KEY en el .env")
         return
@@ -123,10 +125,10 @@ def hablar(texto: str):
         "input": {"text": texto_limpio},
         "voice": {
             "languageCode": "es-ES",
-            "name": "es-ES-Neural2-A"  # Voz neuronal natural en español de España
+            "name": "es-ES-Neural2-A"  #voz en español
         },
         "audioConfig": {
-            "audioEncoding": "LINEAR16"  # Formato WAV sin compresión para reproducir directo
+            "audioEncoding": "LINEAR16"  #waw sin compresión que sounddevice puede reproducir directamente
         }
     }
 
@@ -140,7 +142,7 @@ def hablar(texto: str):
             print("Google TTS no devolvió audio.")
             return
 
-        # Decodificar WAV en memoria y reproducir con sounddevice
+        #decodificar WAV temporal y reproducir con sounddevice
         audio_bytes = base64.b64decode(audio_base64)
         with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
             frecuencia = wf.getframerate()
@@ -156,12 +158,15 @@ def hablar(texto: str):
         print(f"Error al sintetizar o reproducir audio: {e}")
 
 def detener_audio():
-    """Detiene inmediatamente cualquier reproducción de audio en curso."""
+
     sd.stop()
 
 
-# === BLOQUE DE PRUEBA LOCAL ===
+
 if __name__ == "__main__":
+    
+#prueba local para verificar módulo de grabación, transcripción y TTS con Groq Whisper y Google Cloud TTS
+    
     """ 
     import time
     
