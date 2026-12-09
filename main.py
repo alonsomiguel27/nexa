@@ -230,8 +230,9 @@ def main(page: ft.Page):
     campo_busqueda_local = ft.TextField(
         label="¿Qué te apetece?",
         hint_text="Ej: Una cafetería cerca",
-        multiline=True,
-        border_radius=10
+        multiline=False,
+        border_radius=10,
+        on_submit=lambda e: solicitar_recomendacion(e)
     )
 
     contenedor_resultados = ft.Column(spacing=15)
@@ -851,26 +852,30 @@ def main(page: ft.Page):
         if not peticion:
             return
 
+        campo_busqueda_local.visible = False  
         contenedor_resultados.controls.clear()
         contenedor_resultados.controls.append(
             ft.Container(content=ft.ProgressRing(color=t("brand_highlight")), alignment=ft.alignment.Alignment(0, 0), padding=50)
         )
         page.update() #muestra un indicador de progreso mientras se realiza la búsqueda
 
-        lugares_crudos = ejecutar_busqueda_places(peticion) #realiza la búsqueda de lugares cercanos usando la API de Google Places
+        try:
+            lugares_crudos = ejecutar_busqueda_places(peticion)
 
-        if lugares_crudos:
-            recomendacion = generar_recomendacion_contextual(
-                peticion, lugares_crudos, estado_app["historial"]
-            )
-            estado_app["ultima_imagen_descubrir"] = None
-            estado_app["ultimo_resultado_descubrir"] = recomendacion
-            registrar_historial("user", peticion)
-            registrar_historial("assistant", recomendacion)
-        else:
-            estado_app["ultimo_resultado_descubrir"] = "No se encontraron sitios o falló la conexión con Google."
-
-        renderizar_vista_descubrir()
+            if lugares_crudos:
+                recomendacion = generar_recomendacion_contextual(
+                    peticion, lugares_crudos, estado_app["historial"]
+                )
+                estado_app["ultima_imagen_descubrir"] = None
+                estado_app["ultimo_resultado_descubrir"] = recomendacion
+                registrar_historial("user", peticion)
+                registrar_historial("assistant", recomendacion)
+            else:
+                estado_app["ultimo_resultado_descubrir"] = "No se encontraron sitios o falló la conexión con Google."
+        finally:
+            campo_busqueda_local.value = ""
+            campo_busqueda_local.visible = True
+            renderizar_vista_descubrir()
 
     async def analizar_foto_click(e):
         
