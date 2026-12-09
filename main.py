@@ -222,9 +222,10 @@ def main(page: ft.Page):
     campo_peticion_ruta = ft.TextField(
         label="Dime tu plan de viaje",
         hint_text="Ej: Voy 3 días a Roma, quiero ver Trastevere.",
-        multiline=True,
+        multiline=False,
         min_lines=2,
-        border_radius=10
+        border_radius=10,
+        on_submit=lambda e: procesar_peticion_ruta(e)
     )
 
     campo_busqueda_local = ft.TextField(
